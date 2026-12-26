@@ -21,9 +21,23 @@
 
 module emu
 (
-	`include "sys/emu_ports.vh"
+`ifdef MISTER_CHAMELEON96
+    `include "template/sys/emu_ports.vh"
+`else
+    `include "sys/emu_ports.vh"
+`endif
 );
-	assign ADC_BUS  = 'Z;
+`ifdef MISTER_CHAMELEON96
+    assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML,
+            SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
+    wire calibrated;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *) reg [1:0] online = 0;
+    always @(posedge clk_sys) online <= {online[0],calibrated};
+    wire ram_ready = online[1];
+`else
+    wire ram_ready = 1'b1;
+`endif
+    assign ADC_BUS  = 'Z;
 	// USER_OUT is driven by the mt32pi instance (user-port MIDI + I2C);
 	// unused user-port pins are held at '1 inside sys/mt32pi.sv.
 
@@ -178,7 +192,9 @@ module emu
 	// misbehave (weird boot chime) unless a different core is loaded first.
 	// Cleared only by reconfig; the ROM stays in SDRAM across warm resets.
 	reg rom_loaded = 1'b0;
-	always @(posedge clk_sys) if (dio_download && dio_index == 0) rom_loaded <= 1'b1;
+`ifndef MISTER_CHAMELEON96
+    always @(posedge clk_sys) if (dio_download && dio_index == 0) rom_loaded <= 1'b1;
+`endif
 
 	localparam [1:0] status_cpu = 2'b10; // 68020
 	reg       n_reset = 0;
@@ -201,7 +217,7 @@ module emu
 			// hardware / lbmactwo). Gating on dio_index==0 fixes the insert-disk reboot.
 			// `!rom_loaded` extends the hold from config until that first ROM
 			// download begins (see the rom_loaded latch above).
-			if(~pll_locked_s || !rom_loaded || status[0] || buttons[1] || RESET || pram_force_reset || (dio_download && dio_index == 0)) begin
+			if(~pll_locked_s || !ram_ready || !rom_loaded || status[0] || buttons[1] || RESET || pram_force_reset || (dio_download && dio_index == 0)) begin
 				rst_cnt <= '1;
 				n_reset <= 0;
 			end
@@ -591,7 +607,14 @@ module emu
 		end
 	end
 
-	hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .WIDE(1)) hps_io
+`ifdef MISTER_CHAMELEON96
+    wire [5:0] sd_blk_cnt[VDNUM];
+    genvar slot;
+    generate for (slot=0; slot<VDNUM; slot=slot+1) begin : single_block
+        assign sd_blk_cnt[slot] = 0;
+    end endgenerate
+`endif
+    hps_io #(.CONF_STR(CONF_STR), .VDNUM(VDNUM), .WIDE(1)) hps_io
 	(
 		.clk_sys(clk_sys),
 		.HPS_BUS(HPS_BUS),
@@ -606,7 +629,11 @@ module emu
 		.info_req(mt32_info_req),
 		.info({4'd0, mt32_info_disp}),
 
-		.sd_lba(sd_lba),
+`ifdef MISTER_CHAMELEON96
+        .sd_blk_cnt(sd_blk_cnt),
+        .ioctl_upload_req(1'b0),
+`endif
+        .sd_lba(sd_lba),
 		.sd_rd(sd_rd),
 		.sd_wr(sd_wr),
 		.sd_ack(sd_ack),
@@ -625,7 +652,7 @@ module emu
 		.ioctl_wr(ioctl_write),
 		.ioctl_addr(ioctl_addr),
 		.ioctl_dout(ioctl_data),
-		.ioctl_wait(ioctl_wait),
+		.ioctl_wait(ioctl_wait || !ram_ready),
 
 		.TIMESTAMP(TIMESTAMP),
 
@@ -1465,7 +1492,12 @@ module emu
 	wire dsk_int_ins;
 	addrController_top ac0
 	(
-		.flp_present(dsk_int_ins),
+`ifdef MISTER_CHAMELEON96
+        // The PSRAM bridge gives SWIM a private address and data path.
+        .flp_present(1'b0),
+`else
+        .flp_present(dsk_int_ins),
+`endif
 		.clk(clk_sys),
 		.clk8(clk8),
 		.clk8_en_p(clk8_en_p),
@@ -1521,9 +1553,13 @@ module emu
 		.overlay_trigger_addr(overlay_trigger_addr),
 
 		.dskReadAddrInt(dskReadAddrInt),
-		.dskReadAckInt(dskReadAckInt),
-		.dskReadAddrExt(dskReadAddrExt),
-		.dskReadAckExt(dskReadAckExt)
+        .dskReadAddrExt(dskReadAddrExt),
+`ifdef MISTER_CHAMELEON96
+        .dskReadAckInt(), .dskReadAckExt()
+`else
+        .dskReadAckInt(dskReadAckInt),
+        .dskReadAckExt(dskReadAckExt)
+`endif
 	);
 
 
@@ -2752,7 +2788,35 @@ module emu
 	// consumes sdram_dl_ack.
 	wire        sdram_dl_ack;
 
-	// Phase 1: the ONLY remaining ioctl_download consumer is the ROM. Floppies
+`ifdef MISTER_CHAMELEON96
+    // Wait for all 262144 big-endian words to be committed. A missing,
+    // interrupted or out-of-order ROM must not release the 68020.
+    reg [18:0] rom_words = 0;
+    reg rom_bad = 0;
+    wire rom_stream = dio_download && dio_index == 0;
+    always @(posedge clk_sys) begin
+        if (!rom_stream && !ioctl_wait) begin
+            rom_words <= 0;
+            rom_bad <= 0;
+        end
+        if (rom_stream && ioctl_write) begin
+            rom_loaded <= 0;
+            if (rom_words[18] || ioctl_addr != {6'd0,rom_words[17:0],1'b0})
+                rom_bad <= 1;
+            else if (!rom_bad) begin
+                dio_data <= {ioctl_data[7:0],ioctl_data[15:8]};
+                dio_a <= {5'b10100,dio_addr[17:0]};
+                ioctl_wait <= 1;
+            end
+        end else if (sdram_dl_ack) begin
+            ioctl_wait <= 0;
+            rom_words <= rom_words + 1'd1;
+            if (&rom_words[17:0] && !rom_bad) rom_loaded <= 1;
+        end
+    end
+    wire flp_int_wr_ack;
+`else
+    // Phase 1: the ONLY remaining ioctl_download consumer is the ROM. Floppies
 	// are block devices now (floppy_loader below), which is also where DC42
 	// detection and the 84-byte strip moved to — they have to live next to the
 	// data to work on a mount rather than a stream.
@@ -2823,6 +2887,7 @@ module emu
 
 	wire flp_int_wr_ack = sdram_dl_ack && dl_ldr_sel;
 	assign wc_ack       = sdram_dl_ack && dl_wc_sel;
+`endif
 
 	// (Floppy-download acceptance counters removed 2026-07-16 with their PFL1
 	// sel-3 readout — recover from git history with the floppy probes.)
@@ -2883,7 +2948,8 @@ module emu
 	// every fetch window handed the CPU floppy data whenever a window landed
 	// inside a (no-longer-slot-aligned) demand access.
 	wire [15:0] sdram_do   = cpu_dout_patched;
-	// during rom/disk download ffff is returned so the screen is black during download
+`ifndef MISTER_CHAMELEON96
+    // during rom/disk download ffff is returned so the screen is black during download
 	// "extra rom" is used to hold the disk image. It's expected to be byte wide and
 	// we thus need to properly demultiplex the word returned from sdram in that case
 	// Disk image is packed 2 bytes per SDRAM word (download byte-swaps so the
@@ -2907,6 +2973,7 @@ module emu
 	assign extra_rom_data_demux = sdram_dskodd_q?
 							 {sdram_out[7:0],sdram_out[7:0]}:{sdram_out[15:8],sdram_out[15:8]};
 	wire [15:0] sdram_out;
+`endif
 
 	// --- Warm-boot path RESTORED (force-cold ROM patch removed 2026-08-24) ------
 	// History: the ROM chooses warm-vs-cold start with a `bne.w` at ROM byte
@@ -2925,7 +2992,50 @@ module emu
 	wire        sdram_cpu_done;
 	wire [15:0] cpu_dout_patched = sdram_cpu_dout;
 
-	// ── Phase C fix (2026-08-18): pipeline the SDRAM request in clk_sys ──────
+`ifdef MISTER_CHAMELEON96
+    wire clk_ram, clk_cap, ps_locked, phase_en, updn, phase_done;
+    wire [4:0] cntsel;
+    wire [22:0] ps_addr;
+    wire [15:0] ps_data, ps_q;
+    wire [1:0] ps_we, ps_ready;
+    wire ps_rd;
+    ch96_psram_pll pll_psram (
+        .refclk(CLK_50M), .clk(clk_ram), .clk_cap(clk_cap), .locked(ps_locked),
+        .phase_en(phase_en), .cntsel(cntsel), .updn(updn), .phase_done(phase_done)
+    );
+    assign PSRAM_SCLK = clk_ram;
+    assign PSRAM2_SCLK = clk_ram;
+    ch96_psram phy (
+        .clk(clk_ram), .scanclk(CLK_50M), .clk_cap(clk_cap), .pll_locked(ps_locked),
+        .phase_en(phase_en), .cntsel(cntsel), .updn(updn), .phase_done(phase_done),
+        .calibrated(calibrated), .addr(ps_addr), .din(ps_data), .rd(ps_rd), .we(ps_we),
+        .ready(ps_ready), .q(ps_q),
+        .PSRAM_CE_N(PSRAM_CE_N), .PSRAM_SIO_IN(PSRAM_SIO_IN),
+        .PSRAM_SIO_OUT(PSRAM_SIO_OUT), .PSRAM_SIO_OE(PSRAM_SIO_OE),
+        .PSRAM2_CE_N(PSRAM2_CE_N), .PSRAM2_SIO_IN(PSRAM2_SIO_IN),
+        .PSRAM2_SIO_OUT(PSRAM2_SIO_OUT), .PSRAM2_SIO_OE(PSRAM2_SIO_OE)
+    );
+
+    wire [7:0] floppy_byte;
+    assign dskReadAckExt = 0; // the upstream LC exposes only the internal drive
+    assign extra_rom_data_demux = {2{floppy_byte}};
+    lc_memory memory (
+        .clk_sys(clk_sys), .clk_ram(clk_ram), .online(ram_ready), .calibrated(calibrated),
+        .cpu_rd(sdram_oe), .cpu_wr(sdram_we), .cpu_ds(sdram_ds),
+        .cpu_addr(memoryAddr), .cpu_din(sdram_din),
+        .cpu_done(sdram_cpu_done), .cpu_dout(sdram_cpu_dout),
+        .rom_req(ioctl_wait), .rom_addr(dio_a[17:0]), .rom_din(dio_data), .rom_ack(sdram_dl_ack),
+        .load_req(flp_int_wr_req), .load_addr(flp_int_wr_addr[19:0]),
+        .load_din(flp_int_wr_data), .load_ack(flp_int_wr_ack),
+        .wc_req(wc_req), .wc_addr(wc_addr[20:1]), .wc_din(wc_data), .wc_ack(wc_ack),
+        .dma_req(mem_eth_req), .dma_wr(mem_eth_we), .dma_addr(mem_eth_addr[22:0]),
+        .dma_din(mem_eth_din), .dma_dout(mem_eth_dout), .dma_ack(mem_eth_ack),
+        .inserted(dsk_int_ins && !flp_loading && !dio_download), .cen(clk8_en_n),
+        .disk_addr(dskReadAddrInt), .disk_hit(dskReadAckInt), .disk_byte(floppy_byte),
+        .addr(ps_addr), .din(ps_data), .rd(ps_rd), .we(ps_we), .ready(ps_ready), .q(ps_q)
+    );
+`else
+    // ── Phase C fix (2026-08-18): pipeline the SDRAM request in clk_sys ──────
 	// STA on the post-fit netlist (scratch/sta_sdram_summary.txt) measured the
 	// clk_sys->clk_mem request paths at **-6.710 ns** with a 15.381 ns window:
 	// the V8 address-translation cone (tg68k|addr -> SIMM compare / mirror
@@ -3067,4 +3177,5 @@ module emu
 		.cpu_dout       ( sdram_cpu_dout           )
 	);
 
+`endif
 endmodule

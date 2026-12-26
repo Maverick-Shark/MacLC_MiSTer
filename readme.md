@@ -1,5 +1,7 @@
 # Macintosh LC for the [MiSTer Board](https://github.com/MiSTer-devel/Main_MiSTer/wiki)
 
+**Chameleon96** — See the [board setup, RBF and memory map](CH96.md).
+
 An emulation core for the **Apple Macintosh LC** running on MiSTer FPGA.
 
 Based on the [MacPlus MiSTer core](https://github.com/MiSTer-devel/MacPlus_MiSTer) by Sorgelig,
