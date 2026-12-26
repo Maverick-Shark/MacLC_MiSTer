@@ -72,6 +72,12 @@ module boot (
     assign hb[31:16]=word;
     assign waiting=hb[37];
     reg ddr_ack;
+    reg [31:0] divider=32'he0e;
+    always @(posedge clk) begin
+        if(dut.pixcfg_write && dut.pixcfg_address==5) divider<=dut.pixcfg_data;
+        if(cpu && (dut.pix_quiet || divider!=(monitor==2 ? 32'h21716 : 32'he0e)))
+            $fatal(1,"pixel clock reconfiguration");
+    end
     emu dut(.CLK_50M(clk),.CLK_AUDIO(clk),.RESET(reset),.HPS_BUS(hb),
             .UART_RXD(1'b1),.USER_IN('1),.DDRAM_BUSY(1'b0),.DDRAM_DOUT(64'b0),
             .DDRAM_DOUT_READY(ddr_ack),

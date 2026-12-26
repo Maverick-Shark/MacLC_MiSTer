@@ -13,7 +13,11 @@ wire [8:0] kbd_data_host, mouse_data_host;' template/sys/hps_io.sv > "$work/hps_
 # Verilator requires a constant array for the keyboard lookup table.
 sed 's/^wire \[9:0\] code/localparam [9:0] code/' rtl/ps2_kbd.sv > "$work/keys.sv"
 printf '`define BUILD_DATE "000000"\n' > "$work/build_id.v"
-sed "s@verilator/@See verilator/@" MacLC.sv > "$work/MacLC.sv"
+# Quartus infers static registers here. Verilator 5.032 otherwise
+# reinitializes the monitor divider and quiet timer on every clock.
+sed -e 's@verilator/@See verilator/@' \
+    -e '/begin : pix_reconfig/{h;d;}' -e '/reg \[2:0\]  state = 0;/G' \
+    MacLC.sv > "$work/MacLC.sv"
 # Use the same short one-second timer as the upstream simulator by default.
 # Keep all other logic, including the FPGA startup delay, in hardware mode.
 sed "s/22'd4062499/22'd${ONESEC_PERIOD:-8192}/" rtl/egret/egret_wrapper.sv > "$work/egret_wrapper.sv"
